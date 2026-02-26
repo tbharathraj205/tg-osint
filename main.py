@@ -1,210 +1,239 @@
+"""
+main.py — TG-OSINT entry point. CLI, orchestration, banner.
+"""
+
+import argparse
+import asyncio
+import json
 import os
-import logging
-from telethon import TelegramClient, functions
-from telethon.tl.functions.contacts import SearchRequest
-from telethon.tl.functions.messages import GetHistoryRequest, ImportChatInviteRequest
-from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto
-from telethon.errors import ChatAdminRequiredError, InviteHashInvalidError, InviteHashExpiredError
 
-# --- Configuration ---
-# !! Replace with your own values from my.telegram.org !!
-api_id = 'YOUR_API_ID'
-api_hash = 'YOUR_API_HASH'
-phone_number = 'YOUR_PHONE_NUMBER' # Use international format (e.g., +12223334444)
-session_name = 'sess001'
-# --- End Configuration ---
+from rich.console import Console
+from rich.table import Table
+from telethon import TelegramClient
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+import config
+from utils import print_banner, log_info, log_success, log_warn, log_error
+from scraper import search_targets, join_target, fetch_messages, fetch_admins, fetch_member_count
+from reporter import (
+    ensure_dirs, load_seen, save_seen,
+    save_messages_txt, save_admins_csv, save_report_json, download_media,
+)
 
-# Keywords
-drug_keywords = [
-    'weed', 'cocaine', 'LSD', 'meth', 'heroin', 'ecstasy', 'MDMA',
-    'marijuana', 'crystal', 'shrooms', 'acid', 'opioids', 'crack'
-]
+console = Console()
 
-groupsdict = {}
 
-# Initialize the Telegram client
-client = TelegramClient(session_name, api_id, api_hash)
+# ── CLI ────────────────────────────────────────────────────────────────────────
 
-async def search_drug_groups():
-    found_groups = []
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="tg-osint",
+        description="TG-OSINT — Telegram OSINT scraper for investigative use.",
+    )
+    parser.add_argument(
+        "--keywords",
+        type=str,
+        default=None,
+        help="Comma-separated keywords to search (overrides built-in list).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=config.DEFAULT_MSG_LIMIT,
+        help=f"Messages to fetch per target (default: {config.DEFAULT_MSG_LIMIT}).",
+    )
+    parser.add_argument(
+        "--search-limit",
+        type=int,
+        default=config.DEFAULT_SEARCH_LIMIT,
+        dest="search_limit",
+        help=f"Max results per keyword search (default: {config.DEFAULT_SEARCH_LIMIT}).",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=config.DEFAULT_OUTPUT_DIR,
+        help=f"Base output directory (default: {config.DEFAULT_OUTPUT_DIR}).",
+    )
+    parser.add_argument(
+        "--no-join",
+        action="store_true",
+        dest="no_join",
+        help="Search only — do not join any group or channel.",
+    )
+    parser.add_argument(
+        "--no-download",
+        action="store_true",
+        dest="no_download",
+        help="Skip media downloads (text + JSON + CSV reports are still saved).",
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Ignore seen.json and re-scrape all discovered targets.",
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="Show verbose/debug output.",
+    )
+    return parser.parse_args()
 
-    for keyword in drug_keywords:
-        result = await client(SearchRequest(
-            q=keyword,
-            limit=10  # Adjust as needed
-        ))
 
-        for chat in result.chats:
-            if chat.megagroup:  # Checks if it's a group
-                group_info = {
-                    'title': chat.title,
-                    'id': chat.id,
-                    'type': 'Group'
-                }
-                found_groups.append(group_info)
-                groupsdict[chat.title] = group_info
+# ── Discovery Table ────────────────────────────────────────────────────────────
 
-            elif chat.broadcast:  # Check if it's a channel
-                channel_info = {
-                    'title': chat.title,
-                    'id': chat.id,
-                    'type': 'Channel'
-                }
-                found_groups.append(channel_info)
-                groupsdict[chat.title] = channel_info
+def print_discovery_table(targets: list[dict]) -> None:
+    table = Table(title="Discovered Targets", border_style="cyan", show_lines=True)
+    table.add_column("#",            style="dim",    width=4)
+    table.add_column("Title",        style="bold white")
+    table.add_column("ID",           style="cyan")
+    table.add_column("Type",         style="magenta")
+    table.add_column("Members",      style="green",  justify="right")
+    table.add_column("Keyword Hits", style="yellow")
 
-            print(f"Found {chat.title} with ID: {chat.id}")
+    for i, t in enumerate(targets, 1):
+        table.add_row(
+            str(i),
+            t["title"],
+            str(t["id"]),
+            t["type"],
+            str(t.get("member_count", 0)),
+            ", ".join(t.get("keyword_hits", [])),
+        )
+    console.print(table)
 
-    return found_groups
 
-async def join_channel_or_group(group_info):
-    try:
-        if group_info['type'] == 'Channel':
-            await client(functions.channels.JoinChannelRequest(
-                channel=group_info['id']
-            ))
-            logger.info(f"Successfully joined Channel: {group_info['title']}")
+# ── Summary ────────────────────────────────────────────────────────────────────
 
-        elif group_info['type'] == 'Group':
-            # Note: Joining groups by ID like this might not work.
-            # You usually need an invite hash (e.g., 'https://t.me/joinchat/HASH')
-            # Using ImportChatInviteRequest with just a group ID will likely fail.
-            # This part of the logic might need revision.
-            await client(ImportChatInviteRequest(
-                hash=group_info['id'] # This is likely incorrect, needs an invite hash
-            ))
-            logger.info(f"Successfully joined Group: {group_info['title']}")
+def print_summary(
+    total_found: int,
+    total_joined: int,
+    total_skipped: int,
+    total_messages: int,
+    total_media: int,
+    total_errors: int,
+) -> None:
+    from rich.panel import Panel
+    summary = (
+        f"[green]Targets found   : {total_found}[/green]\n"
+        f"[green]Targets joined  : {total_joined}[/green]\n"
+        f"[yellow]Targets skipped : {total_skipped}[/yellow]\n"
+        f"[cyan]Messages scraped: {total_messages}[/cyan]\n"
+        f"[cyan]Media downloaded: {total_media}[/cyan]\n"
+        f"[{'red' if total_errors else 'dim'}]Errors          : {total_errors}[/{'red' if total_errors else 'dim'}]"
+    )
+    console.print(Panel(summary, title="[bold]Run Summary[/bold]", border_style="cyan"))
 
-    except Exception as e:
-        logger.error(f"Failed to join {group_info['type']}: {group_info['title']} - {e}")
 
-async def fetch_admin_info(group_info):
-    try:
-        admins = await client(functions.channels.GetParticipantsRequest(
-            channel=group_info['id'],
-            filter=functions.channels.ChannelParticipantsAdmins(),
-            offset=0,
-            limit=100,
-            hash=0
-        ))
+# ── Main ───────────────────────────────────────────────────────────────────────
 
-        admin_info = []
-        for admin in admins.participants:
-            try:
-                # Check if the user has admin rights
-                if hasattr(admin, 'admin_rights') and admin.admin_rights:
-                    admin_info.append({
-                        'id': admin.id,
-                        'username': admin.username or 'No username',
-                        'admin_rights': admin.admin_rights
-                    })
-                    print(f"Admin: {admin.first_name}, Admin Rights: {admin.admin_rights}")
-                else:
-                    # Handle case where the user is not an admin
-                    print(f"User {admin.first_name} is not an admin.")
-            except AttributeError as e:
-                print(f"Error while accessing admin rights for user {admin.first_name}: {str(e)}")
-        
-        return admin_info
-    except Exception as e:
-        logger.error(f"Error fetching admin details for {group_info['title']}: {e}")
-        return []
+async def run(args: argparse.Namespace) -> None:
+    keywords = (
+        [k.strip() for k in args.keywords.split(",") if k.strip()]
+        if args.keywords
+        else config.DEFAULT_KEYWORDS
+    )
 
-async def fetch_and_process_messages(group_info, limit=100):
-    try:
-        # Fetch message history with the specified limit
-        group = await client.get_entity(group_info['id'])
-        history = await client(GetHistoryRequest(
-            peer=group,
-            limit=limit,
-            offset_date=None,
-            offset_id=0,
-            max_id=0,
-            min_id=0,
-            add_offset=0,
-            hash=0
-        ))
+    client = TelegramClient(config.SESSION, config.API_ID, config.API_HASH)
+    await client.start(phone=config.PHONE)
 
-        # Fetch admin details
-        admins = await fetch_admin_info(group_info)
+    # ── Search ──────────────────────────────────────────────────────────────────
+    console.rule("[cyan]Phase 1 — Search[/cyan]")
+    targets = await search_targets(client, keywords, search_limit=args.search_limit)
 
-        # Process the fetched messages
-        return await process_messages(group_info, history.messages, admins)
-    except ChatAdminRequiredError:
-        logger.error(f"Cannot access group {group_info['title']}: Admin rights required.")
-    except Exception as e:
-        logger.error(f"An error occurred while fetching messages from {group_info['title']}: {e}")
+    if not targets:
+        log_warn("No targets found. Exiting.")
+        await client.disconnect()
+        return
 
-async def process_messages(group_info, messages, admins):
-    # Create directories for saving files if they don't exist
-    os.makedirs(f'photos/{group_info["title"]}', exist_ok=True)
-    os.makedirs(f'videos/{group_info["title"]}', exist_ok=True)
-    os.makedirs(f'texts/{group_info["title"]}', exist_ok=True)
-    os.makedirs(f'documents/{group_info["title"]}', exist_ok=True) # Added documents directory
+    # ── Fetch member counts ─────────────────────────────────────────────────────
+    for t in targets:
+        t["member_count"] = await fetch_member_count(client, t)
 
-    # Create a text file for this group or channel
-    text_file_path = f'texts/{group_info["title"]}/{group_info["title"]}_messages.txt'
-    
-    with open(text_file_path, 'w', encoding='utf-8') as text_file:
-        # Write group/channel details
-        text_file.write(f"Group/Channel Name: {group_info['title']}\n")
-        text_file.write(f"ID: {group_info['id']}\n")
-        
-        # Write admin details
-        text_file.write("\nAdmins:\n")
-        for admin in admins:
-            text_file.write(f"Admin ID: {admin['id']}, Username: {admin['username']}, Admin Rights: {admin.get('admin_rights')}\n")
-        text_file.write("\nMessages:\n\n")
-        
-        for message in messages:
-            try:
-                # Write text messages
-                if message.message:
-                    text_file.write(f"Message {message.id}: {message.message}\n\n")
-                    print(f"Text saved in: {text_file_path}")
+    print_discovery_table(targets)
 
-                # Save photos
-                if isinstance(message.media, MessageMediaPhoto):
-                    photo_filename = f'photos/{group_info["title"]}/photo_{message.id}.jpg'
-                    await client.download_media(message, file=photo_filename)
-                    text_file.write(f"Photo saved: {photo_filename}\n")
-                    print(f"Photo saved: {photo_filename}")
+    # ── Deduplication ───────────────────────────────────────────────────────────
+    seen: set[int] = set() if args.reset else load_seen(args.output)
+    new_targets = [t for t in targets if t["id"] not in seen]
+    skipped = len(targets) - len(new_targets)
+    if skipped:
+        log_info(f"Skipping {skipped} already-seen target(s) (use --reset to re-scrape).")
 
-                # Save videos or other documents
-                if isinstance(message.media, MessageMediaDocument):
-                    mime_type = message.media.document.mime_type
-                    # Check if the document is a video
-                    if mime_type and mime_type.startswith('video/'):
-                        video_filename = f'videos/{group_info["title"]}/video_{message.id}.mp4'
-                        await client.download_media(message, file=video_filename)
-                        text_file.write(f"Video saved: {video_filename}\n")
-                        print(f"Video saved: {video_filename}")
-                    else:
-                        # Handle other document types
-                        # Try to get original file name extension
-                        ext = '.dat' # default extension
-                        for attr in message.media.document.attributes:
-                            if hasattr(attr, 'file_name'):
-                                ext = os.path.splitext(attr.file_name)[-1]
-                                break
-                        
-                        document_filename = f'documents/{group_info["title"]}/document_{message.id}{ext}'
-                        await client.download_media(message, file=document_filename)
-                        text_file.write(f"Document saved: {document_filename}\n")
-                        print(f"Document saved: {document_filename}")
+    # ── Save target list ────────────────────────────────────────────────────────
+    os.makedirs(args.output, exist_ok=True)
+    groups_list_path = os.path.join(args.output, "targets.json")
+    with open(groups_list_path, "w", encoding="utf-8") as f:
+        json.dump(targets, f, ensure_ascii=False, indent=2)
+    log_success(f"Target list saved → {groups_list_path}")
 
-            except Exception as e:
-                print(f"Failed to process message {message.id}: {e}")
+    # ── Join + Scrape ───────────────────────────────────────────────────────────
+    stats = {"joined": 0, "messages": 0, "media": 0, "errors": 0}
 
-async def main():
-    await client.start(phone=phone_number)
+    for i, target in enumerate(new_targets, 1):
+        console.rule(f"[cyan]Target {i}/{len(new_targets)}: {target['title']}[/cyan]")
 
-    # Step 1: Search for groups and channels related to drug trafficking
-    groups = await search_drug_groups()
+        # Join
+        if not args.no_join:
+            console.rule("[cyan]Phase 2 — Join[/cyan]", characters="·")
+            joined = await join_target(client, target)
+            if joined:
+                stats["joined"] += 1
+        else:
+            log_info("--no-join flag set, skipping join.")
 
-    # Step 2: Save the found groups and channels to a file
-    with open
+        # Fetch messages
+        console.rule("[cyan]Phase 3 — Fetch Messages[/cyan]", characters="·")
+        messages = await fetch_messages(client, target, limit=args.limit)
+        stats["messages"] += sum(1 for m in messages if m.message)
+
+        # Fetch admins
+        console.rule("[cyan]Phase 4 — Fetch Admins[/cyan]", characters="·")
+        admins = await fetch_admins(client, target)
+
+        # Ensure output directories
+        dirs = ensure_dirs(args.output, target)
+
+        # Save text transcript
+        txt_path = save_messages_txt(dirs, target, messages, admins)
+        log_success(f"Transcript → {txt_path}")
+
+        # Save admins CSV
+        csv_path = save_admins_csv(dirs, admins)
+        log_success(f"Admins CSV → {csv_path}")
+
+        # Download media
+        media_manifest: dict = {"photos": [], "videos": [], "documents": []}
+        if not args.no_download:
+            console.rule("[cyan]Phase 5 — Download Media[/cyan]", characters="·")
+            media_manifest = await download_media(client, dirs, messages)
+            stats["media"] += sum(len(v) for v in media_manifest.values())
+        else:
+            log_info("--no-download flag set, skipping media.")
+
+        # Save JSON report
+        report_path = save_report_json(dirs, target, admins, messages, media_manifest)
+        log_success(f"Report JSON → {report_path}")
+
+        # Mark as seen
+        seen.add(target["id"])
+        save_seen(args.output, seen)
+
+    await client.disconnect()
+
+    print_summary(
+        total_found=len(targets),
+        total_joined=stats["joined"],
+        total_skipped=skipped,
+        total_messages=stats["messages"],
+        total_media=stats["media"],
+        total_errors=stats["errors"],
+    )
+
+
+def main() -> None:
+    print_banner()
+    args = parse_args()
+    asyncio.run(run(args))
+
+
+if __name__ == "__main__":
+    main()
